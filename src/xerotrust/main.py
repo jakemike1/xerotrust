@@ -16,8 +16,9 @@ from xero import Xero
 
 from xerotrust.jsonl import jsonl_stream
 from .authentication import authenticate, credentials_from_file
-from .assets import command as export_assets_command
+from .assets import command as export_assets_command, export_assets
 from .files import command as export_files_command
+from .read_api import ReadAPI
 from .check import CHECKERS
 from .export import EXPORTS, FileManager, Split, LatestData
 from .exceptions import RateLimitDeferred
@@ -27,6 +28,7 @@ from .transform import TRANSFORMERS, show
 
 
 @click.group()
+@click.version_option(package_name='xerotrust', prog_name='xerotrust')
 @click.option(
     '--auth',
     'auth_path',
@@ -49,8 +51,13 @@ def cli(ctx: click.Context, auth_path: Path, log_level: str | None) -> None:
 @cli.command()
 @click.pass_obj
 @click.option('--client-id', default="")
-@click.option('--assets', is_flag=True, help='Also request read-only access to fixed assets.')
-def login(auth_path: Path, client_id: str, assets: bool) -> None:
+@click.option(
+    '--assets',
+    is_flag=True,
+    expose_value=False,
+    help='Compatibility option: read-only fixed assets are now included by default.',
+)
+def login(auth_path: Path, client_id: str) -> None:
     """Authenticate with Xero and store credentials."""
     if not client_id:
         client_id = click.prompt(
@@ -64,11 +71,7 @@ def login(auth_path: Path, client_id: str, assets: bool) -> None:
         raise click.ClickException(f'No Client ID provided or found in {auth_path}.')
 
     now = time.time()
-    credentials = (
-        authenticate(client_id, extra_scopes=('assets.read',))
-        if assets
-        else authenticate(client_id)
-    )
+    credentials = authenticate(client_id)
     if 'expires_in' in credentials.token and 'expires_at' not in credentials.token:
         credentials.token['expires_at'] = now + credentials.token['expires_in']
 
@@ -194,7 +197,7 @@ def explore(
 @cli.command()
 @click.argument(
     'endpoints',
-    type=click.Choice(list(EXPORTS.keys()), case_sensitive=False),
+    type=click.Choice([*EXPORTS, 'FixedAssets'], case_sensitive=False),
     nargs=-1,
 )
 @click.option(
@@ -249,7 +252,7 @@ def export(
         tenant_ids = all_tenant_data.keys()
 
     if not endpoints:
-        endpoints = EXPORTS.keys()
+        endpoints = (*EXPORTS, 'FixedAssets')
 
     for tenant_id in tenant_ids:
         tenant_data = all_tenant_data[tenant_id]
@@ -267,6 +270,16 @@ def export(
                     FileManager(serializer=TRANSFORMERS['json']) as files,
                 ):
                     files.write(tenant_data, transaction.path(tenant_path / "tenant.json"))
+                    if endpoint == 'FixedAssets':
+                        relative = tenant_path / 'fixed-assets'
+                        export_assets(
+                            ReadAPI(auth_path, tenant_id, 'assets'),
+                            transaction.directory / relative,
+                        )
+                        for name in ('assets.json', 'types.json', 'settings.json', 'manifest.json'):
+                            transaction.path(relative / name)
+                        latest.save(transaction.path(latest_path))
+                        continue
                     manager = getattr(xero, endpoint.lower())
                     exporter = EXPORTS[endpoint]
                     counter = counter_manager.counter(
